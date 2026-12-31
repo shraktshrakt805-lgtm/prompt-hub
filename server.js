@@ -8,759 +8,893 @@ const fs = require("fs");
 const path = require("path");
 
 const app = express();
+
 app.use(cors());
-app.use(express.json({ limit: "10mb" }));
+app.use(express.json({ limit: "2mb" }));
 
 const PORT = process.env.PORT || 3000;
+const BOT_TOKEN = process.env.BOT_TOKEN || "";
 const ADMIN_ID = String(process.env.ADMIN_ID || "");
-const BOT_TOKEN = process.env.BOT_TOKEN;
 
-const DATA_FILE = path.join(__dirname, "prompts.json");
-const UPLOADS_FILE = path.join(__dirname, "uploads.json");
-const ANNOUNCEMENT_FILE = path.join(__dirname, "announcement.json");
+const DATA = {
+  prompts: path.join(__dirname, "prompts.json"),
+  uploads: path.join(__dirname, "uploads.json"),
+  announcement: path.join(__dirname, "announcement.json")
+};
 
-function readJson(file, fallback = []) {
+const SECTIONS = {
+  general: "البرومبتات",
+  image: "تعديل الصور",
+  video: "إنشاء الفيديوهات",
+  useful: "مفيد جداً"
+};
+
+function readJSON(file, fallback) {
   try {
-    const data = JSON.parse(fs.readFileSync(file, "utf8"));
-    return data;
-  } catch {
+    if (!fs.existsSync(file)) {
+      fs.writeFileSync(file, JSON.stringify(fallback, null, 2));
+      return fallback;
+    }
+    return JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch (e) {
+    console.error("Read error:", file, e.message);
     return fallback;
   }
 }
 
-function writeJson(file, data) {
-  fs.writeFileSync(file, JSON.stringify(data, null, 2), "utf8");
+function writeJSON(file, data) {
+  fs.writeFileSync(file, JSON.stringify(data, null, 2));
 }
 
-function loadPrompts() {
-  return readJson(DATA_FILE, []);
+let prompts = readJSON(DATA.prompts, []);
+let uploads = readJSON(DATA.uploads, []);
+let announcement = readJSON(DATA.announcement, { message: "" });
+
+if (!Array.isArray(prompts)) prompts = [];
+if (!Array.isArray(uploads)) uploads = [];
+
+function savePrompts() {
+  writeJSON(DATA.prompts, prompts);
 }
 
-function savePrompts(data) {
-  writeJson(DATA_FILE, data);
+function saveUploads() {
+  writeJSON(DATA.uploads, uploads);
 }
 
-function loadUploads() {
-  return readJson(UPLOADS_FILE, []);
+function saveAnnouncement() {
+  writeJSON(DATA.announcement, announcement);
 }
 
-function saveUploads(data) {
-  writeJson(UPLOADS_FILE, data);
+function nextId(items) {
+  return items.reduce((max, item) =>
+    Math.max(max, Number(item.id) || 0), 0) + 1;
 }
 
-function loadAnnouncement() {
-  return readJson(ANNOUNCEMENT_FILE, {
-    text: "",
-    updated_at: null
-  });
+function inferSection(p) {
+  const s = String(p.section || p.category || "").toLowerCase();
+
+  if (["image", "images", "photo", "تعديل الصور"].includes(s))
+    return "image";
+
+  if (["video", "videos", "إنشاء الفيديوهات"].includes(s))
+    return "video";
+
+  if (["useful", "مفيد جداً"].includes(s))
+    return "useful";
+
+  return "general";
 }
 
-function saveAnnouncement(data) {
-  writeJson(ANNOUNCEMENT_FILE, data);
+function isTextFile(name) {
+  return /\.(txt|md|json|html?|js|css|csv|xml|log|yaml|yml|ini|sql|py)$/i.test(name || "");
 }
 
-// API
+function sectionPrompts(section) {
+  return prompts
+    .filter(p => inferSection(p) === section)
+    .map(p => ({ ...p, section: inferSection(p) }));
+}
+
+// ================= API =================
+
 app.get("/", (req, res) => {
-  res.send("PROMPT HUB API is running");
+  res.send("PROMPT HUB SERVER IS RUNNING");
 });
 
 app.get("/api/library", (req, res) => {
   res.json(
-    loadPrompts().map(p => ({
+    prompts.map(p => ({
       id: p.id,
       title: p.title,
-      category: p.category,
-      icon: p.icon,
-      desc: p.desc
+      category: p.category || "",
+      section: inferSection(p),
+      icon: p.icon || "✍️",
+      desc: p.desc || ""
     }))
   );
 });
 
 app.get("/api/prompt/:id", (req, res) => {
-  const prompt = loadPrompts().find(
-    p => String(p.id) === String(req.params.id)
+  const p = prompts.find(x => String(x.id) === String(req.params.id));
+
+  if (!p) {
+    return res.status(404).json({ error: "Prompt not found" });
+  }
+
+  res.json({ ...p, section: inferSection(p) });
+});
+
+app.get("/api/files", (req, res) => {
+  res.json(
+    uploads
+      .filter(f => isTextFile(f.name))
+      .map(f => ({
+        id: f.id,
+        name: f.name,
+        size: f.file_size || 0,
+        mime_type: f.mime_type || ""
+      }))
   );
-
-  if (!prompt) {
-    return res.status(404).json({ error: "Not found" });
-  }
-
-  res.json(prompt);
 });
 
-app.get("/api/announcement", (req, res) => {
-  const announcement = loadAnnouncement();
-
-  res.json({
-    text: announcement.text || "",
-    updated_at: announcement.updated_at || null
-  });
-});
-
-// Telegram Bot
-if (BOT_TOKEN && ADMIN_ID) {
-  const bot = new TelegramBot(BOT_TOKEN, {
-    polling: true
-  });
-
-  const sessions = new Map();
-
-  function keyOf(msg) {
-    return `${msg.chat.id}:${msg.from.id}`;
-  }
-
-  function isAdmin(msg) {
-    return msg.from &&
-      String(msg.from.id) === ADMIN_ID;
-  }
-
-  function send(chatId, text, options = {}) {
-    return bot.sendMessage(chatId, text, options)
-      .catch(err => console.error("Telegram:", err.message));
-  }
-
-  // قائمة الأوامر مع وصف عربي
-  bot.setMyCommands([
-    { command: "start", description: "بدء التشغيل والترحيب" },
-    { command: "help", description: "شرح جميع الأوامر" },
-    { command: "list", description: "عرض البرومبتات" },
-    { command: "add", description: "إضافة برومبت جديد" },
-    { command: "edit", description: "تعديل برومبت" },
-    { command: "delete", description: "حذف برومبت" },
-    { command: "search", description: "البحث عن برومبت" },
-    { command: "stats", description: "إحصائيات المكتبة" },
-    { command: "file", description: "رفع ملف جديد" },
-    { command: "files", description: "عرض الملفات المرفوعة" },
-    { command: "getfile", description: "استرجاع ملف محفوظ" },
-    { command: "message", description: "نشر رسالة أعلى التطبيق" },
-    { command: "deletemessage", description: "حذف الرسالة المنشورة" },
-    { command: "cancel", description: "إلغاء العملية" }
-  ]).catch(err => console.error("Commands:", err.message));
-
-  function helpText() {
-    return (
-      "👑 PROMPT HUB — لوحة الإدارة\n\n" +
-      "/start — 👋 بدء التشغيل والترحيب\n" +
-      "/help — 📖 شرح الأوامر\n" +
-      "/list — 📚 عرض البرومبتات\n" +
-      "/add — ➕ إضافة برومبت جديد\n" +
-      "/edit ID — ✏️ تعديل برومبت\n" +
-      "/delete ID — 🗑️ حذف برومبت\n" +
-      "/search كلمة — 🔍 البحث\n" +
-      "/stats — 📊 الإحصائيات\n" +
-      "/file — 📎 رفع ملف بأي صيغة\n" +
-      "/files — 📁 عرض الملفات المرفوعة\n" +
-      "/getfile ID — 📥 استرجاع ملف\n" +
-      "/message — 📢 نشر رسالة أعلى التطبيق\n" +
-      "/deletemessage — ❌ حذف الرسالة\n" +
-      "/cancel — 🚫 إلغاء العملية\n\n" +
-      "لإضافة برومبت استخدم /add.\n" +
-      "لرفع ملف استخدم /file.\n" +
-      "لنشر رسالة استخدم /message."
-    );
-  }
-
-  // START
-  bot.onText(/^\/start(?:@\w+)?$/, msg => {
-    if (!isAdmin(msg)) {
-      return send(msg.chat.id, "غير مصرح لك باستخدام لوحة الإدارة.");
-    }
-
-    send(
-      msg.chat.id,
-      "👑 أهلاً بي عبد الهادي، شرفتنا ونورتا ❤️\n\n" +
-      "✨ مرحب بيك في لوحة إدارة PROMPT HUB.\n" +
-      "📚 مكتبة البرومبتات الذكية\n\n" +
-      "استخدم /help لعرض الأوامر."
-    );
-  });
-
-  // HELP
-  bot.onText(/^\/help(?:@\w+)?$/, msg => {
-    if (!isAdmin(msg)) return;
-    send(msg.chat.id, helpText());
-  });
-
-  // LIST
-  bot.onText(/^\/list(?:@\w+)?$/, msg => {
-    if (!isAdmin(msg)) return;
-
-    const data = loadPrompts();
-
-    if (!data.length) {
-      return send(msg.chat.id, "المكتبة فارغة.");
-    }
-
-    const lines = data.map(p =>
-      `${p.id}. ${p.title}`
-    );
-
-    send(msg.chat.id, "📚 قائمة البرومبتات:\n\n" + lines.join("\n"));
-  });
-
-  // SEARCH
-  bot.onText(/^\/search(?:@\w+)?(?:\s+(.+))?$/, (msg, match) => {
-    if (!isAdmin(msg)) return;
-
-    const q = String(match[1] || "").trim().toLowerCase();
-
-    if (!q) {
-      return send(msg.chat.id, "استخدم:\n/search كلمة البحث");
-    }
-
-    const found = loadPrompts().filter(p =>
-      [p.title, p.category, p.desc, p.content]
-        .some(v => String(v || "").toLowerCase().includes(q))
-    );
-
-    if (!found.length) {
-      return send(msg.chat.id, "لم أجد نتائج مطابقة.");
-    }
-
-    send(
-      msg.chat.id,
-      "🔍 نتائج البحث:\n\n" +
-      found.map(p => `${p.id}. ${p.title}`).join("\n")
-    );
-  });
-
-  // STATS
-  bot.onText(/^\/stats(?:@\w+)?$/, msg => {
-    if (!isAdmin(msg)) return;
-
-    const data = loadPrompts();
-    const categories = {};
-
-    data.forEach(p => {
-      const category = p.category || "عام";
-      categories[category] = (categories[category] || 0) + 1;
-    });
-
-    send(
-      msg.chat.id,
-      `📊 إحصائيات PROMPT HUB\n\n` +
-      `إجمالي البرومبتات: ${data.length}\n` +
-      `عدد التصنيفات: ${Object.keys(categories).length}\n\n` +
-      Object.entries(categories)
-        .map(([name, count]) => `• ${name}: ${count}`)
-        .join("\n")
-    );
-  });
-
-  // ADD
-  bot.onText(/^\/add(?:@\w+)?$/, msg => {
-    if (!isAdmin(msg)) return;
-
-    sessions.set(keyOf(msg), {
-      mode: "add",
-      stage: "metadata"
-    });
-
-    send(
-      msg.chat.id,
-      "➕ إضافة برومبت جديد\n\n" +
-      "أرسل البيانات بهذا الشكل:\n\n" +
-      "الاسم: اسم البرومبت\n" +
-      "التصنيف: general\n" +
-      "الوصف: وصف مختصر"
-    );
-  });
-
-  // EDIT
-  bot.onText(/^\/edit(?:@\w+)?(?:\s+(\d+))?$/, (msg, match) => {
-    if (!isAdmin(msg)) return;
-
-    const id = match[1];
-
-    if (!id) {
-      return send(msg.chat.id, "استخدم: /edit رقم_البرومبت");
-    }
-
-    const prompt = loadPrompts().find(
-      p => String(p.id) === String(id)
-    );
-
-    if (!prompt) {
-      return send(msg.chat.id, "البرومبت غير موجود.");
-    }
-
-    sessions.set(keyOf(msg), {
-      mode: "edit",
-      stage: "metadata",
-      id: id
-    });
-
-    send(
-      msg.chat.id,
-      `✏️ تعديل البرومبت: ${prompt.title}\n\n` +
-      "أرسل البيانات الجديدة:\n\n" +
-      "الاسم: الاسم الجديد\n" +
-      "التصنيف: general\n" +
-      "الوصف: وصف مختصر"
-    );
-  });
-
-  // DELETE
-  bot.onText(/^\/delete(?:@\w+)?(?:\s+(\d+))?$/, (msg, match) => {
-    if (!isAdmin(msg)) return;
-
-    const id = match[1];
-
-    if (!id) {
-      return send(msg.chat.id, "استخدم: /delete رقم_البرومبت");
-    }
-
-    const prompt = loadPrompts().find(
-      p => String(p.id) === String(id)
-    );
-
-    if (!prompt) {
-      return send(msg.chat.id, "البرومبت غير موجود.");
-    }
-
-    send(
-      msg.chat.id,
-      `هل تريد حذف:\n${prompt.title}`,
-      {
-        reply_markup: {
-          inline_keyboard: [[
-            {
-              text: "🗑️ تأكيد الحذف",
-              callback_data: `del_yes:${id}`
-            },
-            {
-              text: "إلغاء",
-              callback_data: `del_no:${id}`
-            }
-          ]]
-        }
-      }
-    );
-  });
-
-  // FILE
-  bot.onText(/^\/file(?:@\w+)?$/, msg => {
-    if (!isAdmin(msg)) return;
-
-    sessions.set(keyOf(msg), {
-      mode: "file",
-      stage: "attachment"
-    });
-
-    send(
-      msg.chat.id,
-      "📎 أرسل الملف الآن يا عبد الهادي.\n\n" +
-      "يمكنك إرسال مستند أو صورة أو فيديو أو صوت أو ملصق."
-    );
-  });
-
-  // FILES
-  bot.onText(/^\/files(?:@\w+)?$/, msg => {
-    if (!isAdmin(msg)) return;
-
-    const files = loadUploads();
-
-    if (!files.length) {
-      return send(msg.chat.id, "لا توجد ملفات مرفوعة.");
-    }
-
-    send(
-      msg.chat.id,
-      "📁 الملفات المرفوعة:\n\n" +
-      files.slice(-30).reverse()
-        .map(f => `${f.id}. ${f.name} (${f.type})`)
-        .join("\n")
-    );
-  });
-
-  // GET FILE
-  bot.onText(/^\/getfile(?:@\w+)?\s+(\d+)$/, async (msg, match) => {
-    if (!isAdmin(msg)) return;
-
-    const file = loadUploads().find(
-      f => String(f.id) === String(match[1])
+app.get("/api/file/:id/content", async (req, res) => {
+  try {
+    const file = uploads.find(
+      f => String(f.id) === String(req.params.id)
     );
 
     if (!file) {
+      return res.status(404).json({ error: "File not found" });
+    }
+
+    if (!isTextFile(file.name)) {
+      return res.status(400).json({ error: "Not a text file" });
+    }
+
+    if (!BOT_TOKEN) {
+      return res.status(500).json({ error: "Bot not configured" });
+    }
+
+    const telegramUrl =
+      `https://api.telegram.org/file/bot${BOT_TOKEN}/`;
+
+    const bot = new TelegramBot(BOT_TOKEN);
+    const filePath = await bot.getFileLink(file.file_id);
+
+    const response = await fetch(filePath);
+
+    if (!response.ok) {
+      throw new Error("Telegram file download failed");
+    }
+
+    const buffer = Buffer.from(await response.arrayBuffer());
+
+    if (buffer.length > 1024 * 1024) {
+      return res.status(413).json({ error: "File too large" });
+    }
+
+    res.json({
+      id: file.id,
+      name: file.name,
+      content: buffer.toString("utf8")
+    });
+
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: "Could not read file" });
+  }
+});
+
+app.get("/api/announcement", (req, res) => {
+  res.json(announcement);
+});
+
+// ================= TELEGRAM BOT =================
+
+let bot = null;
+const sessions = new Map();
+const pendingDeletes = new Map();
+
+function isAdmin(msg) {
+  return ADMIN_ID &&
+    String(msg.from.id) === ADMIN_ID;
+}
+
+function send(chatId, text, options = {}) {
+  return bot.sendMessage(chatId, text, {
+    ...options
+  });
+}
+
+function adminOnly(msg) {
+  if (!isAdmin(msg)) {
+    send(msg.chat.id, "هذا الأمر مخصص للإدارة فقط.");
+    return false;
+  }
+  return true;
+}
+
+function cancelSession(chatId) {
+  sessions.delete(String(chatId));
+}
+
+function startAdd(msg, section) {
+  const chatId = msg.chat.id;
+
+  sessions.set(String(chatId), {
+    type: "add",
+    section,
+    step: "title",
+    data: {}
+  });
+
+  send(
+    chatId,
+    `➕ إضافة إلى قسم ${SECTIONS[section]}\n\nأرسل اسم البرومبت:`
+  );
+}
+
+function startEdit(msg, section) {
+  const chatId = msg.chat.id;
+
+  sessions.set(String(chatId), {
+    type: "edit",
+    section,
+    step: "id",
+    data: {}
+  });
+
+  send(chatId, "أرسل رقم البرومبت الذي تريد تعديله:");
+}
+
+function startDelete(msg, section) {
+  const chatId = msg.chat.id;
+
+  const list = sectionPrompts(section);
+
+  if (!list.length) {
+    return send(chatId, "لا توجد برومبتات في هذا القسم.");
+  }
+
+  const keyboard = list.map(p => [{
+    text: `🗑️ ${p.title} (#${p.id})`,
+    callback_data: `delete:${p.id}:${section}`
+  }]);
+
+  send(chatId, "اختر البرومبت الذي تريد حذفه:", {
+    reply_markup: { inline_keyboard: keyboard }
+  });
+}
+
+function listSection(msg, section) {
+  const list = sectionPrompts(section);
+
+  if (!list.length) {
+    return send(msg.chat.id, "القسم فارغ حالياً.");
+  }
+
+  let text = `📚 ${SECTIONS[section]}\n\n`;
+
+  list.forEach(p => {
+    text += `#${p.id} - ${p.title}\n`;
+  });
+
+  send(msg.chat.id, text);
+}
+
+function saveNewPrompt(chatId, session) {
+  const p = {
+    id: nextId(prompts),
+    title: session.data.title,
+    category: session.data.category || session.section,
+    desc: session.data.desc || "",
+    content: session.data.content,
+    section: session.section,
+    icon: session.section === "image" ? "📸" :
+      session.section === "video" ? "🎬" :
+      session.section === "useful" ? "💎" : "✍️"
+  };
+
+  prompts.push(p);
+  savePrompts();
+  cancelSession(chatId);
+
+  send(
+    chatId,
+    `✅ تمت إضافة البرومبت بنجاح\n\nالاسم: ${p.title}\nالرقم: ${p.id}\nالقسم: ${SECTIONS[p.section]}`
+  );
+}
+
+function finishEdit(chatId, session) {
+  const index = prompts.findIndex(
+    p => String(p.id) === String(session.data.id)
+  );
+
+  if (index === -1) {
+    cancelSession(chatId);
+    return send(chatId, "لم يتم العثور على البرومبت.");
+  }
+
+  prompts[index] = {
+    ...prompts[index],
+    title: session.data.title,
+    category: session.data.category,
+    desc: session.data.desc,
+    content: session.data.content,
+    section: session.section
+  };
+
+  savePrompts();
+  cancelSession(chatId);
+
+  send(chatId, "✅ تم تعديل البرومبت بنجاح.");
+}
+
+// ================= COMMANDS =================
+
+if (BOT_TOKEN && ADMIN_ID) {
+  bot = new TelegramBot(BOT_TOKEN, { polling: true });
+
+  bot.on("polling_error", err => {
+    console.error("Telegram polling:", err.message);
+  });
+
+  bot.onText(/^\/start$/, msg => {
+    if (!adminOnly(msg)) return;
+
+    send(
+      msg.chat.id,
+      "أهلاً بي عبد الهادي، شرفتنا ونورتنا 🌟\n\nمرحباً بك في لوحة إدارة PROMPT HUB.\n\nاكتب /help لعرض جميع الأوامر."
+    );
+  });
+
+  bot.onText(/^\/help$/, msg => {
+    if (!adminOnly(msg)) return;
+
+    send(msg.chat.id,
+`📚 أوامر PROMPT HUB
+
+➕ إضافة البرومبتات:
+/add - إضافة برومبت عادي
+/addimage - إضافة برومبت تعديل الصور
+/addvideo - إضافة برومبت إنشاء الفيديوهات
+/adduseful - إضافة برومبت مفيد
+
+📋 عرض الأقسام:
+/list
+/listimage
+/listvideo
+/listuseful
+
+✏️ تعديل:
+/edit
+/editimage
+/editvideo
+/edituseful
+
+🗑️ حذف:
+/delete
+/deleteimage
+/deletevideo
+/deleteuseful
+
+📂 الملفات:
+/file
+/files
+/getfile رقم
+/deletefile
+
+📢 الإعلانات:
+/message
+/deletemessage
+
+🔎 البحث والإحصائيات:
+/search كلمة
+/stats
+
+❌ إلغاء العملية:
+/cancel`);
+  });
+
+  bot.onText(/^\/add$/, msg => {
+    if (adminOnly(msg)) startAdd(msg, "general");
+  });
+
+  bot.onText(/^\/addimage$/, msg => {
+    if (adminOnly(msg)) startAdd(msg, "image");
+  });
+
+  bot.onText(/^\/addvideo$/, msg => {
+    if (adminOnly(msg)) startAdd(msg, "video");
+  });
+
+  bot.onText(/^\/adduseful$/, msg => {
+    if (adminOnly(msg)) startAdd(msg, "useful");
+  });
+
+  bot.onText(/^\/list$/, msg => {
+    if (adminOnly(msg)) listSection(msg, "general");
+  });
+
+  bot.onText(/^\/listimage$/, msg => {
+    if (adminOnly(msg)) listSection(msg, "image");
+  });
+
+  bot.onText(/^\/listvideo$/, msg => {
+    if (adminOnly(msg)) listSection(msg, "video");
+  });
+
+  bot.onText(/^\/listuseful$/, msg => {
+    if (adminOnly(msg)) listSection(msg, "useful");
+  });
+
+  bot.onText(/^\/edit$/, msg => {
+    if (adminOnly(msg)) startEdit(msg, "general");
+  });
+
+  bot.onText(/^\/editimage$/, msg => {
+    if (adminOnly(msg)) startEdit(msg, "image");
+  });
+
+  bot.onText(/^\/editvideo$/, msg => {
+    if (adminOnly(msg)) startEdit(msg, "video");
+  });
+
+  bot.onText(/^\/edituseful$/, msg => {
+    if (adminOnly(msg)) startEdit(msg, "useful");
+  });
+
+  bot.onText(/^\/delete$/, msg => {
+    if (adminOnly(msg)) startDelete(msg, "general");
+  });
+
+  bot.onText(/^\/deleteimage$/, msg => {
+    if (adminOnly(msg)) startDelete(msg, "image");
+  });
+
+  bot.onText(/^\/deletevideo$/, msg => {
+    if (adminOnly(msg)) startDelete(msg, "video");
+  });
+
+  bot.onText(/^\/deleteuseful$/, msg => {
+    if (adminOnly(msg)) startDelete(msg, "useful");
+  });
+
+  // ================= FILE UPLOAD =================
+
+  bot.onText(/^\/file$/, msg => {
+    if (!adminOnly(msg)) return;
+
+    sessions.set(String(msg.chat.id), {
+      type: "file",
+      step: "upload"
+    });
+
+    send(
+      msg.chat.id,
+      "📂 أرسل الملف الآن يا عبد الهادي.\n\nالملفات النصية المدعومة ستظهر في قسم TXT للنسخ."
+    );
+  });
+
+  bot.onText(/^\/files$/, msg => {
+    if (!adminOnly(msg)) return;
+
+    if (!uploads.length) {
+      return send(msg.chat.id, "لا توجد ملفات محفوظة.");
+    }
+
+    let text = "📂 الملفات المحفوظة:\n\n";
+
+    uploads.forEach(f => {
+      text += `#${f.id} - ${f.name}\n`;
+    });
+
+    send(msg.chat.id, text);
+  });
+
+  bot.onText(/^\/getfile\s+(\d+)$/, async (msg, match) => {
+    if (!adminOnly(msg)) return;
+
+    const f = uploads.find(x => String(x.id) === match[1]);
+
+    if (!f) {
       return send(msg.chat.id, "الملف غير موجود.");
     }
 
     try {
-      if (file.type === "photo") {
-        return await bot.sendPhoto(msg.chat.id, file.file_id);
-      }
-
-      if (file.type === "video") {
-        return await bot.sendVideo(msg.chat.id, file.file_id);
-      }
-
-      if (file.type === "audio") {
-        return await bot.sendAudio(msg.chat.id, file.file_id);
-      }
-
-      if (file.type === "voice") {
-        return await bot.sendVoice(msg.chat.id, file.file_id);
-      }
-
-      if (file.type === "animation") {
-        return await bot.sendAnimation(msg.chat.id, file.file_id);
-      }
-
-      if (file.type === "sticker") {
-        return await bot.sendSticker(msg.chat.id, file.file_id);
-      }
-
-      return await bot.sendDocument(msg.chat.id, file.file_id);
-    } catch (err) {
-      send(msg.chat.id, "تعذر استرجاع الملف حالياً.");
+      await bot.sendDocument(msg.chat.id, f.file_id);
+    } catch (e) {
+      send(msg.chat.id, "تعذر إرسال الملف.");
     }
   });
 
-  // ANNOUNCEMENT
-  bot.onText(/^\/message(?:@\w+)?$/, msg => {
-    if (!isAdmin(msg)) return;
+  bot.onText(/^\/deletefile(?:\s+(\d+))?$/, (msg, match) => {
+    if (!adminOnly(msg)) return;
 
-    sessions.set(keyOf(msg), {
-      mode: "message",
-      stage: "announcement"
+    const id = match[1];
+
+    if (id) {
+      const f = uploads.find(x => String(x.id) === id);
+
+      if (!f) return send(msg.chat.id, "الملف غير موجود.");
+
+      pendingDeletes.set(String(msg.chat.id), {
+        type: "file",
+        id: Number(id)
+      });
+
+      return send(msg.chat.id, `هل تريد حذف الملف؟\n\n${f.name} (#${f.id})`, {
+        reply_markup: {
+          inline_keyboard: [[
+            { text: "نعم، احذف", callback_data: "file_yes" },
+            { text: "إلغاء", callback_data: "file_no" }
+          ]]
+        }
+      });
+    }
+
+    if (!uploads.length) {
+      return send(msg.chat.id, "لا توجد ملفات لحذفها.");
+    }
+
+    const keyboard = uploads.map(f => [{
+      text: `🗑️ ${f.name} (#${f.id})`,
+      callback_data: `file_select:${f.id}`
+    }]);
+
+    send(msg.chat.id, "اختر الملف الذي تريد حذفه:", {
+      reply_markup: { inline_keyboard: keyboard }
+    });
+  });
+
+  // ================= ANNOUNCEMENTS =================
+
+  bot.onText(/^\/message$/, msg => {
+    if (!adminOnly(msg)) return;
+
+    sessions.set(String(msg.chat.id), {
+      type: "announcement"
     });
 
-    send(
-      msg.chat.id,
-      "📢 اكتب الرسالة التي تريد نشرها أعلى التطبيق.\n\n" +
-      "ستظهر لكل الأشخاص الذين يدخلون التطبيق."
+    send(msg.chat.id, "📢 أرسل نص الإعلان الذي تريد عرضه في التطبيق:");
+  });
+
+  bot.onText(/^\/deletemessage$/, msg => {
+    if (!adminOnly(msg)) return;
+
+    pendingDeletes.set(String(msg.chat.id), {
+      type: "announcement"
+    });
+
+    send(msg.chat.id, "هل تريد حذف الإعلان الحالي؟", {
+      reply_markup: {
+        inline_keyboard: [[
+          { text: "نعم، احذف", callback_data: "announcement_yes" },
+          { text: "إلغاء", callback_data: "announcement_no" }
+        ]]
+      }
+    });
+  });
+
+  // ================= SEARCH & STATS =================
+
+  bot.onText(/^\/search(?:\s+(.+))?$/, (msg, match) => {
+    if (!adminOnly(msg)) return;
+
+    const q = String(match[1] || "").trim().toLowerCase();
+
+    if (!q) return send(msg.chat.id, "اكتب كلمة البحث بعد الأمر.");
+
+    const found = prompts.filter(p =>
+      `${p.title} ${p.desc} ${p.content}`.toLowerCase().includes(q)
     );
-  });
 
-  // DELETE ANNOUNCEMENT
-  bot.onText(/^\/deletemessage(?:@\w+)?$/, msg => {
-    if (!isAdmin(msg)) return;
+    if (!found.length) {
+      return send(msg.chat.id, "لم يتم العثور على نتائج.");
+    }
 
-    saveAnnouncement({
-      text: "",
-      updated_at: new Date().toISOString()
+    let text = "🔎 نتائج البحث:\n\n";
+
+    found.forEach(p => {
+      text += `#${p.id} - ${p.title}\n`;
     });
 
-    send(msg.chat.id, "🗑️ تم حذف الرسالة من أعلى التطبيق.");
+    send(msg.chat.id, text);
   });
 
-  // CANCEL
-  bot.onText(/^\/cancel(?:@\w+)?$/, msg => {
-    if (!isAdmin(msg)) return;
+  bot.onText(/^\/stats$/, msg => {
+    if (!adminOnly(msg)) return;
 
-    sessions.delete(keyOf(msg));
+    const count = section => sectionPrompts(section).length;
+    const text =
+`📊 إحصائيات PROMPT HUB
+
+📝 البرومبتات: ${count("general")}
+📸 تعديل الصور: ${count("image")}
+🎬 إنشاء الفيديوهات: ${count("video")}
+💎 مفيد جداً: ${count("useful")}
+📂 الملفات: ${uploads.length}
+
+الإجمالي: ${prompts.length} برومبت`;
+
+    send(msg.chat.id, text);
+  });
+
+  bot.onText(/^\/cancel$/, msg => {
+    if (!adminOnly(msg)) return;
+
+    cancelSession(msg.chat.id);
+    pendingDeletes.delete(String(msg.chat.id));
+
     send(msg.chat.id, "تم إلغاء العملية.");
   });
 
-  // METADATA PARSER
-  function parseMetadata(text) {
-    const lines = String(text).split(/\r?\n/);
+  // ================= FILE RECEIVING =================
 
-    function get(label) {
-      const line = lines.find(x =>
-        x.trim().toLowerCase().startsWith(label.toLowerCase())
-      );
+  bot.on("document", async msg => {
+    if (!isAdmin(msg)) return;
 
-      return line
-        ? line.substring(line.indexOf(":") + 1).trim()
-        : "";
-    }
+    const session = sessions.get(String(msg.chat.id));
 
-    const title = get("الاسم:") || get("name:");
-    const category = get("التصنيف:") || get("category:") || "general";
-    const desc = get("الوصف:") || get("description:") || "برومبت جديد";
+    if (!session || session.type !== "file") return;
 
-    if (!title) return null;
+    const doc = msg.document;
 
-    return { title, category, desc };
-  }
-
-  // SAVE PROMPT
-  function savePrompt(msg, content) {
-    const key = keyOf(msg);
-    const session = sessions.get(key);
-
-    if (!session || session.stage !== "content") return;
-
-    content = String(content || "").trim();
-
-    if (!content) {
-      return send(msg.chat.id, "محتوى البرومبت فارغ.");
-    }
-
-    const data = loadPrompts();
-
-    if (session.mode === "edit") {
-      const index = data.findIndex(
-        p => String(p.id) === String(session.id)
-      );
-
-      if (index < 0) {
-        sessions.delete(key);
-        return send(msg.chat.id, "البرومبت غير موجود.");
-      }
-
-      data[index] = {
-        ...data[index],
-        title: session.title,
-        category: session.category,
-        desc: session.desc,
-        content
-      };
-
-      savePrompts(data);
-      sessions.delete(key);
-
-      return send(msg.chat.id, "✅ تم تعديل البرومبت بنجاح.");
-    }
-
-    const prompt = {
-      id: Date.now(),
-      title: session.title,
-      category: session.category,
-      desc: session.desc,
-      content,
-      icon: "✨"
+    const f = {
+      id: nextId(uploads),
+      name: doc.file_name || `file_${Date.now()}`,
+      file_id: doc.file_id,
+      file_size: doc.file_size || 0,
+      mime_type: doc.mime_type || ""
     };
 
-    data.push(prompt);
-    savePrompts(data);
-    sessions.delete(key);
+    uploads.push(f);
+    saveUploads();
+    cancelSession(msg.chat.id);
 
     send(
       msg.chat.id,
-      `✅ تمت إضافة البرومبت بنجاح.\n\n${prompt.title}\nرقم البرومبت: ${prompt.id}`
+      `✅ تم حفظ الملف\n\nالاسم: ${f.name}\nالرقم: ${f.id}\n\n${isTextFile(f.name) ? "سيظهر في قسم TXT للنسخ." : "تم حفظه للإدارة والاسترجاع من البوت."}`
     );
-  }
+  });
 
-  // ATTACHMENT DETECTOR
-  function getAttachment(msg) {
-    if (msg.document) {
-      return {
-        file: msg.document,
-        type: "document",
-        name: msg.document.file_name || "document"
-      };
-    }
+  // ================= MESSAGE HANDLER =================
 
-    if (msg.photo && msg.photo.length) {
-      return {
-        file: msg.photo[msg.photo.length - 1],
-        type: "photo",
-        name: "photo.jpg"
-      };
-    }
-
-    if (msg.video) {
-      return {
-        file: msg.video,
-        type: "video",
-        name: msg.video.file_name || "video"
-      };
-    }
-
-    if (msg.audio) {
-      return {
-        file: msg.audio,
-        type: "audio",
-        name: msg.audio.file_name || "audio"
-      };
-    }
-
-    if (msg.voice) {
-      return {
-        file: msg.voice,
-        type: "voice",
-        name: "voice.ogg"
-      };
-    }
-
-    if (msg.animation) {
-      return {
-        file: msg.animation,
-        type: "animation",
-        name: "animation.gif"
-      };
-    }
-
-    if (msg.sticker) {
-      return {
-        file: msg.sticker,
-        type: "sticker",
-        name: "sticker.webp"
-      };
-    }
-
-    if (msg.video_note) {
-      return {
-        file: msg.video_note,
-        type: "video_note",
-        name: "video_note.mp4"
-      };
-    }
-
-    return null;
-  }
-
-  // RECEIVE MESSAGES AND FILES
-  bot.on("message", async msg => {
+  bot.on("message", msg => {
     if (!isAdmin(msg)) return;
+    if (!msg.text) return;
 
-    const key = keyOf(msg);
-    const session = sessions.get(key);
+    const chatId = String(msg.chat.id);
+    const text = msg.text.trim();
 
-    if (!session || (msg.text && msg.text.startsWith("/"))) {
-      return;
-    }
+    if (text.startsWith("/")) return;
 
-    // Publish announcement
-    if (session.mode === "message") {
-      const text = String(msg.text || "").trim();
+    const session = sessions.get(chatId);
 
-      if (!text) {
-        return send(msg.chat.id, "أرسل الرسالة كنص.");
-      }
+    if (!session) return;
 
-      saveAnnouncement({
-        text,
+    if (session.type === "announcement") {
+      announcement = {
+        message: text,
         updated_at: new Date().toISOString()
-      });
-
-      sessions.delete(key);
-
-      return send(
-        msg.chat.id,
-        "✅ تم نشر الرسالة أعلى التطبيق لجميع الزوار."
-      );
-    }
-
-    // Upload any supported Telegram attachment
-    if (session.mode === "file") {
-      const attachment = getAttachment(msg);
-
-      if (!attachment) {
-        return send(msg.chat.id, "أرسل ملفاً أو صورة أو فيديو أو صوتاً.");
-      }
-
-      const files = loadUploads();
-
-      const record = {
-        id: Date.now(),
-        name: attachment.name,
-        type: attachment.type,
-        file_id: attachment.file.file_id,
-        mime_type: attachment.file.mime_type || "",
-        uploaded_at: new Date().toISOString()
       };
 
-      files.push(record);
-      saveUploads(files);
-      sessions.delete(key);
+      saveAnnouncement();
+      cancelSession(chatId);
 
-      return send(
-        msg.chat.id,
-        `✅ تم استلام الملف.\n\n${record.name}\nرقم الملف: ${record.id}`
-      );
+      return send(chatId, "✅ تم نشر الإعلان في التطبيق.");
     }
 
-    // Receive prompt metadata
-    if (session.stage === "metadata") {
-      if (!msg.text) {
-        return send(msg.chat.id, "أرسل بيانات البرومبت كنص.");
-      }
-
-      const meta = parseMetadata(msg.text);
-
-      if (!meta) {
-        return send(
-          msg.chat.id,
-          "اكتب الاسم بهذا الشكل:\nالاسم: اسم البرومبت"
-        );
-      }
-
-      Object.assign(session, meta);
-      session.stage = "content";
-
-      return send(
-        msg.chat.id,
-        "تمام. أرسل محتوى البرومبت الآن في رسالة واحدة."
-      );
+    if (session.type === "file") {
+      return send(chatId, "أرسل الملف كمرفق، وليس كنص.");
     }
 
-    // Receive prompt content
-    if (session.stage === "content") {
-      if (msg.text) {
-        return savePrompt(msg, msg.text);
+    if (session.type === "add") {
+      if (session.step === "title") {
+        session.data.title = text;
+        session.step = "category";
+        return send(chatId, "أرسل التصنيف:");
       }
 
-      if (msg.document) {
-        return send(
-          msg.chat.id,
-          "لإضافة محتوى البرومبت أرسل النص مباشرة. ولرفع الملفات استخدم /file."
-        );
+      if (session.step === "category") {
+        session.data.category = text;
+        session.step = "desc";
+        return send(chatId, "أرسل الوصف:");
+      }
+
+      if (session.step === "desc") {
+        session.data.desc = text;
+        session.step = "content";
+        return send(chatId, "أرسل محتوى البرومبت كاملاً:");
+      }
+
+      if (session.step === "content") {
+        session.data.content = text;
+        return saveNewPrompt(chatId, session);
+      }
+    }
+
+    if (session.type === "edit") {
+      if (session.step === "id") {
+        const p = prompts.find(x => String(x.id) === text);
+
+        if (!p) return send(chatId, "رقم البرومبت غير صحيح، أرسل الرقم مرة أخرى.");
+
+        if (inferSection(p) !== session.section) {
+          return send(chatId, "هذا البرومبت ليس في القسم المحدد.");
+        }
+
+        session.data.id = p.id;
+        session.data.title = p.title;
+        session.data.category = p.category || "";
+        session.data.desc = p.desc || "";
+        session.data.content = p.content || "";
+
+        session.step = "title";
+        return send(chatId, `الاسم الحالي: ${p.title}\nأرسل الاسم الجديد:`);
+      }
+
+      if (session.step === "title") {
+        session.data.title = text;
+        session.step = "category";
+        return send(chatId, "أرسل التصنيف الجديد:");
+      }
+
+      if (session.step === "category") {
+        session.data.category = text;
+        session.step = "desc";
+        return send(chatId, "أرسل الوصف الجديد:");
+      }
+
+      if (session.step === "desc") {
+        session.data.desc = text;
+        session.step = "content";
+        return send(chatId, "أرسل محتوى البرومبت الجديد كاملاً:");
+      }
+
+      if (session.step === "content") {
+        session.data.content = text;
+        return finishEdit(chatId, session);
       }
     }
   });
 
-  // DELETE CONFIRMATION
+  // ================= CONFIRMATION BUTTONS =================
+
   bot.on("callback_query", async query => {
-    if (!query.from || String(query.from.id) !== ADMIN_ID) {
+    const data = query.data || "";
+    const chatId = String(query.message.chat.id);
+
+    if (String(query.from.id) !== ADMIN_ID) {
       return bot.answerCallbackQuery(query.id, {
-        text: "غير مصرح لك"
+        text: "غير مسموح."
       });
     }
 
-    const [action, id] = String(query.data || "").split(":");
+    if (data.startsWith("delete:")) {
+      const parts = data.split(":");
+      const id = Number(parts[1]);
+      const section = parts[2];
 
-    if (action === "del_no") {
-      await bot.answerCallbackQuery(query.id);
-      return bot.editMessageText(
-        "تم إلغاء الحذف.",
-        {
-          chat_id: query.message.chat.id,
-          message_id: query.message.message_id
-        }
-      );
-    }
-
-    if (action === "del_yes") {
-      const data = loadPrompts();
-      const updated = data.filter(
-        p => String(p.id) !== String(id)
+      const p = prompts.find(x =>
+        Number(x.id) === id && inferSection(x) === section
       );
 
-      if (updated.length === data.length) {
+      if (!p) {
         return bot.answerCallbackQuery(query.id, {
-          text: "البرومبت غير موجود"
+          text: "البرومبت غير موجود."
         });
       }
 
-      savePrompts(updated);
-
-      await bot.answerCallbackQuery(query.id, {
-        text: "تم الحذف"
+      pendingDeletes.set(chatId, {
+        type: "prompt",
+        id,
+        section
       });
 
-      return bot.editMessageText(
-        "🗑️ تم حذف البرومبت بنجاح.",
+      await bot.editMessageText(
+        `هل تريد حذف هذا البرومبت؟\n\n${p.title}\nرقم: ${p.id}`,
         {
           chat_id: query.message.chat.id,
-          message_id: query.message.message_id
+          message_id: query.message.message_id,
+          reply_markup: {
+            inline_keyboard: [[
+              { text: "نعم، احذف", callback_data: "prompt_yes" },
+              { text: "إلغاء", callback_data: "prompt_no" }
+            ]]
+          }
         }
       );
+
+      return bot.answerCallbackQuery(query.id);
     }
-  });
 
-  bot.on("polling_error", err => {
-    console.error("Telegram polling error:", err.message);
-  });
+    if (data.startsWith("file_select:")) {
+      const id = Number(data.split(":")[1]);
+      const f = uploads.find(x => Number(x.id) === id);
 
-  console.log("PROMPT HUB Telegram admin enabled");
+      if (!f) return bot.answerCallbackQuery(query.id, {
+        text: "الملف غير موجود."
+      });
+
+      pendingDeletes.set(chatId, { type: "file", id });
+
+      await bot.sendMessage(
+        query.message.chat.id,
+        `هل تريد حذف الملف؟\n\n${f.name} (#${f.id})`,
+        {
+          reply_markup: {
+            inline_keyboard: [[
+              { text: "نعم، احذف", callback_data: "file_yes" },
+              { text: "إلغاء", callback_data: "file_no" }
+            ]]
+          }
+        }
+      );
+
+      return bot.answerCallbackQuery(query.id);
+    }
+
+    const pending = pendingDeletes.get(chatId);
+
+    if (data === "prompt_yes" && pending?.type === "prompt") {
+      prompts = prompts.filter(p =>
+        !(Number(p.id) === pending.id &&
+          inferSection(p) === pending.section)
+      );
+
+      savePrompts();
+      pendingDeletes.delete(chatId);
+
+      await bot.answerCallbackQuery(query.id, { text: "تم الحذف" });
+      return bot.sendMessage(query.message.chat.id, "✅ تم حذف البرومبت.");
+    }
+
+    if (data === "prompt_no") {
+      pendingDeletes.delete(chatId);
+      await bot.answerCallbackQuery(query.id, { text: "تم الإلغاء" });
+      return bot.sendMessage(query.message.chat.id, "تم إلغاء الحذف.");
+    }
+
+    if (data === "file_yes" && pending?.type === "file") {
+      uploads = uploads.filter(f => Number(f.id) !== pending.id);
+      saveUploads();
+      pendingDeletes.delete(chatId);
+
+      await bot.answerCallbackQuery(query.id, { text: "تم الحذف" });
+      return bot.sendMessage(query.message.chat.id, "✅ تم حذف الملف.");
+    }
+
+    if (data === "file_no") {
+      pendingDeletes.delete(chatId);
+      await bot.answerCallbackQuery(query.id, { text: "تم الإلغاء" });
+      return bot.sendMessage(query.message.chat.id, "تم إلغاء الحذف.");
+    }
+
+    if (data === "announcement_yes" && pending?.type === "announcement") {
+      announcement = { message: "" };
+      saveAnnouncement();
+      pendingDeletes.delete(chatId);
+
+      await bot.answerCallbackQuery(query.id, { text: "تم الحذف" });
+      return bot.sendMessage(query.message.chat.id, "✅ تم حذف الإعلان.");
+    }
+
+    if (data === "announcement_no") {
+      pendingDeletes.delete(chatId);
+      await bot.answerCallbackQuery(query.id, { text: "تم الإلغاء" });
+      return bot.sendMessage(query.message.chat.id, "تم إلغاء الحذف.");
+    }
+
+    bot.answerCallbackQuery(query.id);
+  });
 
 } else {
-  console.warn("ضع BOT_TOKEN و ADMIN_ID في إعدادات Render.");
+  console.log("Telegram bot disabled: BOT_TOKEN or ADMIN_ID missing.");
 }
 
+// ================= START SERVER =================
+
 app.listen(PORT, () => {
-  console.log("PROMPT HUB running on port " + PORT);
+  console.log(`PROMPT HUB running on port ${PORT}`);
 });
